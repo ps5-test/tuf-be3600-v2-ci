@@ -62,8 +62,8 @@ jobs:
         shell: gosu docker bash --noprofile --norc -e -o pipefail {0}
     env:
       MODEL: ${{ inputs.model || 'tuf-be3600_v2' }}
-      GIT_REPO: ${{ env.SOURCE_REPO }}
-      GIT_REF: ${{ env.SOURCE_REF }}
+      GIT_REPO: https://github.com/ps5-test/asuswrt-merlin.ng.git
+      GIT_REF: ${{ inputs.ref || 'add-tuf-be3600-v2-build-target' }}
       PROJECT_DIR: /project/repo
       ARTIFACTS_DIR: /project/artifacts/build
 
@@ -155,7 +155,7 @@ jobs:
       - name: Archive artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: firmware-${{ inputs.model || 'tuf-be3600_v2' }}-${{ env.SOURCE_REF }}
+          name: firmware-${{ inputs.model || 'tuf-be3600_v2' }}-${{ inputs.ref || 'add-tuf-be3600-v2-build-target' }}
           path: /project/artifacts/build
           if-no-files-found: error
           compression-level: 1
