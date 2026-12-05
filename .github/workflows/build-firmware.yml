@@ -66,6 +66,7 @@ jobs:
       GIT_REF: ${{ inputs.ref || 'add-tuf-be3600-v2-build-target' }}
       PROJECT_DIR: /project/repo
       ARTIFACTS_DIR: /project/artifacts/build
+      LOG_DIR: /project/artifacts/logs
 
     steps:
       - name: Show environment
@@ -106,7 +107,13 @@ jobs:
           ls -l "release/${SDK}/targets/96764GW/"
 
       - name: Build
+        # `-k` (keep going) is essential: the AsusWrt build is a huge
+        # dependency graph and a plain `make` stops at the FIRST error.
+        # With -k make continues and reports EVERY failing target, so one
+        # CI run surfaces all remaining blockers instead of one per run.
+        # The full log is tee'd to disk and analysed in the next step.
         run: |
+          mkdir -p "${LOG_DIR}"
           echo "--- space before build ---"
           df -h
           cd "${PROJECT_DIR}/release/${SDK}"
@@ -115,50 +122,113 @@ jobs:
           echo "--- toolchain sanity ---"
           echo "CROSS_COMPILE path: $(command -v arm-buildroot-linux-gnueabi-gcc || echo MISSING)"
           arm-buildroot-linux-gnueabi-gcc --version | head -1
-          echo "--- make ${MODEL} (serial) ---"
-          make "${MODEL}"
+          echo "--- make -k ${MODEL} (serial) ---"
+          set +e
+          make -k "${MODEL}" 2>&1 | tee "${LOG_DIR}/build.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "make exit code: ${rc}"
+          echo "${rc}" > "${LOG_DIR}/make-exit-code.txt"
+          exit "${rc}"
+
+      - name: Summarise build failures
+        # Always runs, even when the build failed. Produces a compact list of
+        # every distinct problem so the 18 MB log does not have to be read
+        # by hand.
+        if: always()
+        shell: bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          LOG="${LOG_DIR}/build.log"
+          OUT="${LOG_DIR}/errors.txt"
+          if [ ! -f "${LOG}" ]; then
+            echo "::error::No build log was produced"
+            exit 1
+          fi
+          {
+            echo "==============================================================="
+            echo " TUF-BE3600_V2 build failure summary"
+            echo " source: $(cd "${PROJECT_DIR}" && git log -1 --oneline 2>/dev/null || echo unknown)"
+            echo " make exit code: $(cat "${LOG_DIR}/make-exit-code.txt" 2>/dev/null || echo n/a)"
+            echo "==============================================================="
+            echo
+            echo "--- 1. Failing make targets (unique) -------------------------"
+            grep -oE '\*\*\* \[[^]]*\] Error [0-9]+' "${LOG}" | sort -u || true
+            echo
+            echo "--- 2. Missing prebuild / blob paths (unique) ---------------"
+            grep -oE "cannot stat '[^']+'" "${LOG}" | sed "s/cannot stat '//;s/'$//" | sort -u || true
+            echo
+            echo "--- 3. 'No rule to make target' (unique) --------------------"
+            grep -oE "No rule to make target '[^']+'" "${LOG}" | sort -u || true
+            echo
+            echo "--- 4. Compiler fatal errors (unique) -----------------------"
+            grep -oE '[a-zA-Z0-9_./-]+\.[ch]:[0-9]+:[0-9]+: (fatal error|error): .*' "${LOG}" \
+              | sed -E 's/.*: (fatal error|error): /: /' | sort -u | head -80 || true
+            echo
+            echo "--- 5. Linker / ld errors (unique) -------------------------"
+            grep -oE 'ld: .*|cannot find -l[a-zA-Z0-9_.+-]*|undefined reference to .*' "${LOG}" \
+              | sort -u | head -80 || true
+            echo
+            echo "--- 6. configure failures (unique) -------------------------"
+            grep -oE 'configure: error: .*' "${LOG}" | sort -u | head -40 || true
+            echo
+            echo "--- 7. Fatal shell / script errors (unique) -----------------"
+            grep -oE '^(/[^ ]+)?[a-zA-Z0-9_./-]+\.(sh|pl): line [0-9]+: .*' "${LOG}" | sort -u | head -40 || true
+            echo
+            echo "--- 8. Tail of the log (last 60 lines) ---------------------"
+            tail -60 "${LOG}"
+          } > "${OUT}" 2>&1
+          echo "----- errors.txt -----"
+          cat "${OUT}"
 
       - name: Collect artifacts
+        if: always()
         run: |
           mkdir -p "${ARTIFACTS_DIR}"
           IMAGE_PATH="${PROJECT_DIR}/release/${SDK}/image"
-          cd "${IMAGE_PATH}"
-          echo "--- image/ contents ---"
-          ls -la
+          if [ -d "${IMAGE_PATH}" ]; then
+            cd "${IMAGE_PATH}"
+            echo "--- image/ contents ---"
+            ls -la
 
-          # CFE ROM images are board bootloader dumps, not installable firmware.
-          rm -f ./*cferom*
+            # CFE ROM images are board bootloader dumps, not installable firmware.
+            rm -f ./*cferom*
 
-          shopt -s nullglob
-          produced=()
-          for f in ./*.w ./*.pkgtb ./*.trx ./*.chk ./*.bin; do
-            [ -f "$f" ] || continue
-            produced+=("$f")
-          done
+            shopt -s nullglob
+            produced=()
+            for f in ./*.w ./*.pkgtb ./*.trx ./*.chk ./*.bin; do
+              [ -f "$f" ] || continue
+              produced+=("$f")
+            done
 
-          if [ "${#produced[@]}" -eq 0 ]; then
-            echo "::error::No firmware image was produced in ${IMAGE_PATH}"
-            exit 1
+            for f in "${produced[@]}"; do
+              name="$(basename "$f")"
+              echo "artifact: $name ($(stat -c '%s' "$f") bytes)"
+              cp "$f" "${ARTIFACTS_DIR}/"
+              (cd "${ARTIFACTS_DIR}" && md5sum "$name" > "$name.md5")
+              (cd "${ARTIFACTS_DIR}" && sha256sum "$name" > "$name.sha256")
+            done
           fi
 
-          for f in "${produced[@]}"; do
-            name="$(basename "$f")"
-            echo "artifact: $name ($(stat -c '%s' "$f") bytes)"
-            cp "$f" "${ARTIFACTS_DIR}/"
-            (cd "${ARTIFACTS_DIR}" && md5sum "$name" > "$name.md5")
-            (cd "${ARTIFACTS_DIR}" && sha256sum "$name" > "$name.sha256")
-          done
-
           echo "--- built artifacts ---"
-          ls -la "${ARTIFACTS_DIR}"
+          ls -la "${ARTIFACTS_DIR}" || true
 
-      - name: Archive artifacts
+      - name: Archive firmware artifacts
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: firmware-${{ inputs.model || 'tuf-be3600_v2' }}-${{ inputs.ref || 'add-tuf-be3600-v2-build-target' }}
           path: /project/artifacts/build
-          if-no-files-found: error
+          if-no-files-found: warn
           compression-level: 1
+
+      - name: Archive build logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs-${{ inputs.model || 'tuf-be3600_v2' }}
+          path: /project/artifacts/logs
+          if-no-files-found: warn
+          compression-level: 9
 
       - name: Disk after build
         if: always()
